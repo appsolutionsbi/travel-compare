@@ -1,7 +1,14 @@
 """Synthetic travel data for frontend development. These are not travel quotes."""
 
-from dataclasses import dataclass
-from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
+
+from models import (
+    ComparisonResult,
+    CostBreakdown,
+    DataSource,
+    TravelOption,
+    TripRequest,
+)
 
 CITIES = {
     "60601": {"name": "Chicago, IL", "coords": (41.8819, -87.6278)},
@@ -28,56 +35,104 @@ ROUTES = {
     },
 }
 
-FUEL_PRICE = 3.25
+FUEL_PRICE = Decimal("3.25")
+CENT = Decimal("0.01")
+ZERO = Decimal("0.00")
 
 
-@dataclass(frozen=True)
-class TripRequest:
-    origin_zip: str
-    destination_zip: str
-    departure: date
-    return_date: date | None
-    travelers: int
-    mpg: float
+def round_currency(amount: Decimal) -> Decimal:
+    return amount.quantize(CENT, rounding=ROUND_HALF_UP)
 
 
-def compare_trip(request: TripRequest) -> list[dict]:
-    """Return a consistent mock result for each mode, with group costs in USD."""
-    if request.origin_zip == request.destination_zip:
-        raise ValueError("Origin and destination must be different.")
-    route = ROUTES.get(frozenset((request.origin_zip, request.destination_zip)))
+def calculate_totals(
+    costs: CostBreakdown,
+    travelers: int,
+) -> tuple[Decimal | None, Decimal | None]:
+
+    amounts = costs.model_dump().values()
+
+    if any(amount is None for amount in amounts):
+        return None, None
+
+    total = round_currency(sum(amounts, ZERO))
+
+    return total, round_currency(total / travelers)
+
+
+def compare_trip(request: TripRequest) -> ComparisonResult:
+    route = ROUTES.get(
+        frozenset((request.origin_zip, request.destination_zip))
+    )
+
     if route is None:
         raise ValueError("Choose one of the supported demo routes.")
-    if request.departure < date.today():
-        raise ValueError("Departure cannot be in the past.")
-    if request.return_date and request.return_date < request.departure:
-        raise ValueError("Return date must be on or after departure.")
-    if not 1 <= request.travelers <= 10 or not 5 <= request.mpg <= 150:
-        raise ValueError("Enter 1–10 travelers and 5–150 MPG.")
 
     legs = 2 if request.return_date is not None else 1
 
-    def result(mode, hours, *, tickets=0, fuel=0, tolls=0, ground=0):
-        group_cost = round(tickets + fuel + tolls + ground, 2)
-        return {
-            "Mode": mode,
-            "Tickets": round(tickets, 2),
-            "Fuel": round(fuel, 2),
-            "Tolls": round(tolls, 2),
-            "Ground transport": round(ground, 2),
-            "Total cost": group_cost,
-            "Per traveler": round(group_cost / request.travelers, 2),
-            "Total hours": round(hours * legs, 2),
-        }
+    def result(
+        mode,
+        hours,
+        *,
+        tickets=ZERO,
+        fuel=ZERO,
+        tolls=ZERO,
+        ground=ZERO,
+        distance_miles=None,
+    ):
+        costs = CostBreakdown(
+            tickets_usd=round_currency(Decimal(tickets)),
+            fuel_usd=round_currency(Decimal(fuel)),
+            tolls_usd=round_currency(Decimal(tolls)),
+            parking_usd=ZERO,
+            baggage_usd=ZERO,
+            ground_transportation_usd=round_currency(
+                Decimal(ground)
+            ),
+        )
 
-    return [
-        result("Flight", route["flight_hours"],
-               tickets=route["flight_fare"] * request.travelers * legs,
-               ground=route["flight_ground"] * legs),
-        result("Driving", route["drive_hours"],
-               fuel=route["miles"] * legs / request.mpg * FUEL_PRICE,
-               tolls=route["tolls"] * legs),
-        result("Train", route["train_hours"],
-               tickets=route["train_fare"] * request.travelers * legs,
-               ground=route["train_ground"] * legs),
-    ]
+        total, per_traveler = calculate_totals(
+            costs, request.travelers
+        )
+
+        return TravelOption(
+            transportation_mode=mode,
+            distance_miles=distance_miles,
+            duration_minutes=int(hours * 60 * legs),
+            total_cost_usd=total,
+            cost_per_traveler_usd=per_traveler,
+            cost_breakdown=costs,
+            data_source=DataSource(
+                provider="Synthetic demo data",
+                price_type="mock",
+            ),
+            availability_status="available",
+        )
+
+    return ComparisonResult(
+        trip=request,
+        options=[
+            result(
+                "flight",
+                route["flight_hours"],
+                tickets=route["flight_fare"] * request.travelers * legs,
+                ground=route["flight_ground"] * legs,
+            ),
+            result(
+                "driving",
+                route["drive_hours"],
+                fuel=(
+                    Decimal(route["miles"] * legs)
+                    / request.vehicle_mpg
+                    * FUEL_PRICE
+                ),
+                tolls=route["tolls"] * legs,
+                distance_miles=Decimal(route["miles"] * legs),
+            ),
+            result(
+                "train",
+                route["train_hours"],
+                tickets=route["train_fare"] * request.travelers * legs,
+                ground=route["train_ground"] * legs,
+            ),
+        ],
+    )
